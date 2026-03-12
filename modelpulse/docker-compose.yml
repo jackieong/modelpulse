@@ -1,0 +1,83 @@
+version: "3.9"
+
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg15
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-modelpulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-modelpulse}
+      POSTGRES_DB: ${POSTGRES_DB:-modelpulse}
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+      - ./infra/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U modelpulse"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ingest:
+    build: ./ingest
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql://modelpulse:modelpulse@timescaledb:5432/modelpulse
+      DEMO_MODE: ${DEMO_MODE:-false}
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    volumes:
+      - ./ingest:/app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  consumer:
+    build: ./consumer
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql://modelpulse:modelpulse@timescaledb:5432/modelpulse
+      DRIFT_WINDOW_MINUTES: ${DRIFT_WINDOW_MINUTES:-60}
+      DRIFT_THRESHOLD: ${DRIFT_THRESHOLD:-0.2}
+      ALERT_CHANNEL: ${ALERT_CHANNEL:-log}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    volumes:
+      - ./consumer:/app
+
+  dashboard:
+    build: ./dashboard
+    ports:
+      - "3000:3000"
+    environment:
+      VITE_API_URL: http://localhost:8000
+    depends_on:
+      - ingest
+
+volumes:
+  redis_data:
+  timescale_data:
